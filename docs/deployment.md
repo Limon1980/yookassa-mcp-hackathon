@@ -36,7 +36,7 @@
 
 2. **На боевом сервере:**
    ```bash
-   cd /var/www/html/yookassa-mcp-hackathon
+   cd /var/www/html/yookassa-mcp-classifieds-agent
    git pull origin main
    ```
 
@@ -60,6 +60,9 @@ mysql -u root -p max_bd_baraholka < migrations/07_create_admin_conversations.sql
 # Задача 09 (реестр пользователей и массовые рассылки):
 php scripts/migrate_09.php
 # Или прямой импорт: mysql -u root -p max_bd_baraholka < migrations/09_broadcast_enhancements.sql
+
+# Задача 21 (платные закрепы и ЮKassa MCP):
+php scripts/migrate_21.php
 ```
 
 Скрипт автоматически создаст базу `max_bd_baraholka` и все необходимые таблицы (`base_baraholka`, `bufer_baraholka_bot`, `base_photo_baraholka`, `max_bot_messages`, `broadcast_log`, `list_message`, `admin_conversations`, `admin_conversation_messages`).
@@ -171,17 +174,19 @@ chmod -R 775 logs/
 * **`logs/channel_detect.log`** — Лог событий подключения бота к каналам и чатам с их ID.
 * **`logs/db_errors.log`** — Ошибки выполнения SQL-запросов и подключения к MySQL.
 * **`logs/cron.log`** — Лог работы периодической публикации по Cron (`list_post.php`).
+* **`logs/pins.log`** — Журнал автоматического снятия истекших закрепов в канале (`scripts/cron_unpin_expired.php`).
 
 Для просмотра логов в реальном времени:
 ```bash
 tail -f logs/webhook.log
 tail -f logs/bot.log
 tail -f logs/errors.log
+tail -f logs/pins.log
 ```
 
 ---
 
-## 9. Настройка планировщика Cron (публикация объявлений)
+## 9. Настройка планировщика Cron (публикация и автоснятие закрепов)
 
 ### 9.1. Публикация объявлений из очереди (каждые 15 минут)
 Для отложенной публикации объявлений каждые 15 минут добавьте задание в crontab пользователя на сервере:
@@ -192,10 +197,26 @@ crontab -e
 
 Добавьте строку:
 ```bash
-*/15 * * * * /usr/bin/php /var/www/html/yookassa-mcp-hackathon/list_post.php >> /var/www/html/yookassa-mcp-hackathon/logs/cron.log 2>&1
+*/15 * * * * /usr/bin/php /var/www/html/yookassa-mcp-classifieds-agent/list_post.php >> /var/www/html/yookassa-mcp-classifieds-agent/logs/cron.log 2>&1
 ```
 *(путь к директории проекта и бинарнику php скорректируйте под вашу конфигурацию сервера)*.
 Скрипт защищен от наложения lock-файлом в директории `locks/cron_queue.lock`.
+
+### 9.2. Автоматическое снятие просроченных закрепов в канале (каждые 5 минут)
+Для своевременного снятия закрепления постов в топе канала по истечении оплаченного времени (6, 12 или 24 часа) добавьте вызов `scripts/cron_unpin_expired.php`:
+
+```bash
+*/5 * * * * /usr/bin/php /var/www/html/yookassa-mcp-classifieds-agent/scripts/cron_unpin_expired.php >> /var/www/html/yookassa-mcp-classifieds-agent/logs/pins.log 2>&1
+```
+Скрипт находит записи с `pin_status = 'active' AND pin_until <= NOW()`, вызывает метод MAX API `DELETE /chats/{chatId}/pin`, переводит статус в `expired` и отправляет автору вежливое уведомление в MAX.
+
+### 9.3. Проверка оплаты MCP-платежей (каждую минуту)
+Для платежей, созданных через ЮKassa MCP, стандартный webhook магазина не отправляется. Чтобы статус оплаты подтягивался автоматически без ручного нажатия кнопки, добавьте в `crontab` запуск `scripts/cron_check_mcp_payments.php`:
+
+```bash
+* * * * * /usr/bin/php /var/www/html/yookassa-mcp-classifieds-agent/scripts/cron_check_mcp_payments.php >> /var/www/html/yookassa-mcp-classifieds-agent/logs/pins.log 2>&1
+```
+*(Для живой демонстрации на сцене используйте режим `--watch`, который опрашивает `get_payment` каждые 5 секунд.)*
 
 ## 10. Эксплуатация массовых рассылок (Broadcast)
 
@@ -248,9 +269,10 @@ const OPENROUTER_RETRY_DELAY_MS = 1500;  // Пауза перед повторо
 const AI_MODERATION_ENABLED     = false; // true: блокировка нарушений и автозапрос оплаты
 const AI_ADVISORY_MODE          = true;  // true: подсказки вердикта ИИ в карточке админа
 
-// === Эквайринг ЮKassa (СБП / Банковские карты) ===
+// === Эквайринг ЮKassa (Банковские карты / СБП / ЮMoney) ===
 const YOOKASSA_ENABLED        = true;  // true: включен прием платежей (включая ручные счета админа)
-const YOOKASSA_TEST_MODE      = false; // true: тестовый магазин, false: боевой (СБП)
+const YOOKASSA_TEST_MODE      = true;  // true: тестовый магазин (оплата тестовой картой), false: боевой магазин
+const YOOKASSA_FORCE_SBP      = false; // true: ограничивать оплату только СБП (только при YOOKASSA_TEST_MODE = false); false: все доступные методы
 const YOOKASSA_AUTO_QUEUE     = false; // true: авто-очередь после оплаты, false: карточка админу на ручной постинг
 const YOOKASSA_SHOP_ID        = 'YOUR_SHOP_ID';
 const YOOKASSA_SECRET_KEY     = 'YOUR_YOOKASSA_SECRET_KEY';
@@ -266,6 +288,18 @@ const COMMENTS_MODERATION_ENABLED      = true;  // Включение/выклю
 const MAX_COMMENTS_CHAT_ID             = '0';   // '0' или пустая строка — все ветки постов канала
 const COMMENTS_MODERATION_NOTIFY_ADMIN = true;  // Отправка карточки об удалении администратору в ЛС
 const COMMENTS_MODERATION_DELETE_ADMIN = false; // true — удалять запрещенные комментарии админа (тест); false — не трогать админа
+
+// === ЮKassa MCP Сервер и платные закрепы в канале (Task 21, 22) ===
+const YOOKASSA_MCP_URL          = 'https://mcp.yookassa.ru/hackathon';
+const YOOKASSA_MCP_TOKEN        = 'YOUR_YOOKASSA_MCP_TOKEN';      // Токен авторизации MCP ЮKassa
+const YOOKASSA_MCP_CACHE_TTL    = 86400;                          // Время жизни кэша схемы tools (24 часа)
+const PIN_SLOT_ENABLED          = true;                           // Включение функционала платных закрепов
+const PIN_PAYMENT_TRANSPORT     = 'mcp';                          // 'mcp' (по умолчанию) или 'rest_sbp'
+const MCP_DEMO_TRACE_TO_ADMIN   = true;                           // Живая телеметрия MCP/LLM администратору
+const OPENROUTER_PIN_MODEL      = 'google/gemini-3.5-flash-lite'; // Выделенная модель для закрепов (Vision + MCP)
+const PIN_TARIFF_6H_PRICE       = 100.00;                         // Закреп на 6 часов
+const PIN_TARIFF_12H_PRICE      = 180.00;                         // Закреп на 12 часов
+const PIN_TARIFF_24H_PRICE      = 300.00;                         // Закреп на 24 часа
 ```
 
 ### 11.2. Сценарии работы системы флагов
@@ -304,6 +338,17 @@ php tests/test_rules_admin_link.php
 
 # 7. Тесты индикатора активности автора в карточке модератора (Task 20):
 php tests/test_user_ad_stats.php
+
+# 8. Тесты и диагностика ЮKassa MCP, закрепов и трейсинга (Task 21–24):
+php scripts/test_mcp_debug.php                  # сквозная проверка подключения к MCP и OpenRouter (Vision + Tool Calling)
+php scripts/watch_mcp.php                       # live-монитор трейсов logs/mcp_demo_trace.jsonl в консоли
+php scripts/cron_check_mcp_payments.php --watch # фоновый авто-опрос MCP-платежей (каждые 5 сек)
+php tests/test_yookassa_mcp.php                 # валидация MCP JSON-RPC клиента и кэширования tools
+php tests/test_pinned_post_service.php          # проверка доступности слотов, тарифов и автоснятия
+php tests/test_mcp_demo_tracer.php              # проверка McpDemoTracer и маскирования секретов
+php tests/test_pin_loading_flow.php             # проверка UX Loading State при выборе тарифа
+php tests/test_pin_payment_check.php            # проверка ручного и fallback-опроса статуса оплаты
+php tests/test_mcp_demo_polish.php              # проверка полировки демо-режима и команды /unpin
 ```
 
 ### 11.4. Логирование и аудит

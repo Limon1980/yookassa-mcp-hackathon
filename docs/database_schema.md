@@ -1,4 +1,4 @@
-# 🗄️ Структура и схема базы данных
+﻿# 🗄️ Структура и схема базы данных
 
 Бот мессенджера MAX работает с **полностью отдельной изолированной базой данных MySQL/MariaDB** (`max_bd_baraholka`), что исключает коллизии идентификаторов пользователей и обеспечивает независимость от других ботов.
 
@@ -25,7 +25,7 @@
 | `channel_message_id` | `VARCHAR(64)` | - | Идентификатор опубликованного сообщения в целевом канале MAX |
 | `date` | `DATETIME` | `INDEX` | Дата и время создания записи |
 | `published_at` | `DATETIME` | - | Дата и точное время публикации объявления в канале MAX |
-| `pay_type` | `VARCHAR(32)` | - | Тариф/статус процесса оплаты: `free` (бесплатное частное), `commercial_pending` (выставлен счет админом на оплату), `commercial_paid` (успешно оплачено через ЮKassa), `commercial_cancelled` (отменено автором) |
+| `pay_type` | `VARCHAR(32)` | - | Тариф/статус процесса оплаты: `free` (бесплатное частное), `commercial_pending` (выставлен счет админом на оплату), `commercial_paid` (успешно оплачено через СБП/ЮKassa), `commercial_cancelled` (отменено автором), `pin_checking` (идет проверка ИИ и генерация счета закрепа через MCP), `pin_pending` (выставлен счет на закреп, бронь 15 мин), `pin_paid` (закреп успешно оплачен) |
 | `pay_comment` | `VARCHAR(255)` | - | Служебный комментарий к тарифу / платежу |
 | `pay_status` | `TINYINT` | - | Статус оплаты: `0` — не оплачено / ожидается оплата, `1` — оплачено |
 | `ai_verdict` | `VARCHAR(32)` | `INDEX` | Вердикт ИИ-модератора: `free`, `commercial`, `banned`, `error` |
@@ -33,6 +33,15 @@
 | `ai_confidence` | `FLOAT` | - | Степень уверенности модели ИИ (`0.0 - 1.0`) |
 | `yookassa_payment_id` | `VARCHAR(64)` | `INDEX` | Идентификатор платежной сессии в ЮKassa |
 | `yookassa_payment_url` | `VARCHAR(512)` | - | URL-ссылка на страницу оплаты заказа в ЮKassa |
+| `pin_duration_hours` | `INT` | - | Длительность закрепа в топе канала в часах (`6`, `12`, `24`) |
+| `pin_price` | `DECIMAL(10,2)` | - | Стоимость услуги закрепа (руб.) |
+| `pin_status` | `ENUM(...)` | `INDEX` | Статус закрепления: `none`, `pending_payment`, `paid`, `active`, `expired`, `cancelled` |
+| `pin_reserved_at` | `DATETIME` | `INDEX` | Время фиксации брони слота закрепа (15-минутный таймаут ожидания оплаты) |
+| `pin_until` | `DATETIME` | `INDEX` | Время планового окончания закрепа в топе канала |
+| `pinned_at` | `DATETIME` | - | Время фактической публикации и закрепления в канале |
+| `pinned_message_id` | `VARCHAR(64)` | - | Идентификатор закрепленного сообщения (`mid`) в MAX API |
+| `mcp_payment_id` | `VARCHAR(64)` | `INDEX` | Идентификатор платежа, созданного агентом через ЮKassa MCP |
+| `mcp_payment_url` | `VARCHAR(512)` | - | Ссылка на подтверждение оплаты (confirmation_url) из ЮKassa MCP |
 
 ---
 
@@ -175,7 +184,7 @@
 | `setCommand($chat_id, $comand): void` | Устанавливает или обновляет FSM-состояние пользователя в `bufer_baraholka_bot`. |
 | `getUserCommand($chat_id): string` | Получает текущее FSM-состояние пользователя. |
 | `clearUserCommand($chat_id): void` | Удаляет состояние пользователя из буфера (выход в главное меню). |
-| `countTodayAds($chat_id): int` | Считает количество поданных объявлений за текущие сутки (лимит 2). |
+| `countTodayAds($chat_id): int` | Считает количество поданных объявлений за текущие сутки (для проверки суточного лимита `AD_DAILY_LIMIT`). |
 | `getUserAdStats($chat_id): array` | Возвращает статистику поданных объявлений пользователя: за последние 3 дня (`count_3days`) и за все время (`count_total`). Исключает незавершенные черновики. |
 | `createAd($chat_id, $user, $fn, $ln, $ph, $text): ?string` | Создает запись черновика в `base_baraholka` (`moder = 0, post = 0`) и возвращает ее ID. |
 | `getDraftId($chat_id): ?int` | Находит активный незавершенный черновик (`moder = 0, post = 0`). |
@@ -211,6 +220,15 @@
 | `logConversationMessage($convId, $role, $senderId, $text): bool` | Записывает сообщение в журнал аудита `admin_conversation_messages`. |
 | `getConversationMessages($convId, $limit = 50): array` | Возвращает историю сообщений диалога. |
 | `logDeletedComment($chatId, $mid, $userId, $name, $user, $text, $word, $cat): bool` | Фиксирует удаленный модератором комментарий в таблице `comments_moderation_log`. |
+| `isPinSlotAvailable(): bool` | Проверяет доступность слота закрепа в канале с учетом активных, оплаченных и 15-минутной брони `pending_payment`. |
+| `getActivePin(): ?array` | Возвращает текущий активный закреп в канале (`id`, `pin_until`, `pinned_message_id`, `chat_id`). |
+| `reservePinSlot(int $adId, int $hours, float $price, string $mcpPaymentId, string $mcpPaymentUrl): bool` | Резервирует слот закрепа на 15 минут с выставлением `pin_reserved_at = NOW()`. |
+| `cancelPinReservation(int $adId): bool` | Снимает бронь слота при отказе пользователя (`pin_status = 'cancelled'`). |
+| `setPinPaid(int $adId): bool` | Фиксирует успешную оплату закрепа (`pin_status = 'paid'`, `pay_status = 1`). |
+| `activatePin(int $adId, string $messageId, int $hours): bool` | Активирует закреп в канале при публикации админом: выставляет `pin_status = 'active'`, `pinned_at = NOW()`, `pin_until = NOW() + N ч`. |
+| `getExpiredPins(): array` | Выбирает истекшие по времени закрепы (`pin_status = 'active' AND pin_until <= NOW()`) для Cron-скрипта. |
+| `markPinExpired(int $adId): bool` | Переводит статус закрепа в `expired`. |
+| `getAdByMcpPaymentId(string $paymentId): ?array` | Находит объявление по идентификатору платежа ЮKassa MCP. |
 
 ---
 
@@ -243,6 +261,12 @@ mysql -u root -p max_bd_baraholka < migrations/10_payment_and_ai_fields.sql
 php scripts/migrate_13.php
 # или напрямую через mysql:
 mysql -u root -p max_bd_baraholka < migrations/13_comments_moderation.sql
+```
+5. Платные закрепы через ЮKassa MCP и OpenRouter Vision (Задача 21):
+```bash
+php scripts/migrate_21.php
+# или напрямую через mysql:
+mysql -u root -p max_bd_baraholka < migrations/21_pinned_posts_and_mcp.sql
 ```
 
 ---
