@@ -304,7 +304,7 @@ class Db {
     }
 
     /**
-     * Подсчет количества объявлений пользователя за текущие сутки (лимит 2 в день)
+     * Подсчет количества объявлений пользователя за текущие сутки (для проверки AD_DAILY_LIMIT)
      */
     public function countTodayAds(string|int $chat_id): int {
         $sql = "SELECT COUNT(*) as ad_count FROM base_baraholka 
@@ -904,6 +904,243 @@ class Db {
                 ':category'     => $category,
             ]
         );
+    }
+
+    /**
+     * Проверка доступности слота платного закрепления в канале MAX
+     * Слот свободен (true), если:
+     * 1) Нет активного опубликованного закрепа (pin_status = 'active' AND pin_until > NOW())
+     * 2) Нет оплаченного закрепа в очереди (pin_status = 'paid')
+     * 3) Нет активной брони слота младше 15 минут (pin_status = 'pending_payment' AND pin_reserved_at >= NOW() - 15m)
+     *
+     * @return bool true если слот свободен для покупки, false если занят
+     */
+    public function isPinSlotAvailable(): bool {
+        $sql = "SELECT id, pin_status, pin_until, pin_reserved_at
+                FROM base_baraholka
+                WHERE 
+                    (pin_status = 'active' AND pin_until > NOW())
+                    OR (pin_status = 'paid')
+                    OR (pin_status = 'pending_payment' AND pin_reserved_at >= DATE_SUB(NOW(), INTERVAL 15 MINUTE))
+                LIMIT 1";
+        $res = $this->query($sql);
+        return empty($res);
+    }
+
+    /**
+     * Получение текущего активного закрепа
+     */
+    public function getActivePin(): ?array {
+        $sql = "SELECT * FROM base_baraholka 
+                WHERE pin_status = 'active' AND pin_until > NOW() 
+                ORDER BY id DESC LIMIT 1";
+        $res = $this->query($sql);
+        return $res[0] ?? null;
+    }
+
+    /**
+     * Атомарная установка статуса проверки закрепа для предотвращения Race Condition / Double-Click
+     */
+    public function setPinChecking(int $adId): bool {
+        if (!$this->isConnected()) {
+            $this->connect();
+            if (!$this->isConnected()) {
+                return false;
+            }
+        }
+        try {
+            $sql = "UPDATE base_baraholka 
+                    SET pay_type = 'pin_checking' 
+                    WHERE id = :id 
+                      AND (pay_type IS NULL OR pay_type = '' OR pay_type = 'free')
+                      AND pay_status = 0";
+            $stmt = $this->dbh->prepare($sql);
+            $stmt->execute([':id' => $adId]);
+            return $stmt->rowCount() > 0;
+        } catch (PDOException $e) {
+            $this->logError("setPinChecking error: {$e->getMessage()} | adId: {$adId}");
+            return false;
+        }
+    }
+
+    /**
+     * Сброс статуса проверки закрепа обратно в 'free'
+     */
+    public function resetPinChecking(int $adId): bool {
+        $sql = "UPDATE base_baraholka 
+                SET pay_type = 'free' 
+                WHERE id = :id 
+                  AND pay_type = 'pin_checking'";
+        return $this->execute($sql, [':id' => $adId]);
+    }
+
+    /**
+     * Бронирование слота закрепа на 15 минут при выставлении счета через MCP
+     */
+    public function reservePinSlot(int $adId, int $hours, float $price, string $mcpPaymentId, string $mcpPaymentUrl): bool {
+        $sql = "UPDATE base_baraholka SET
+                    pin_duration_hours = :hours,
+                    pin_price          = :price,
+                    pin_status         = 'pending_payment',
+                    pin_reserved_at    = NOW(),
+                    pay_type           = 'pin_pending',
+                    pay_status         = 0,
+                    mcp_payment_id     = :payment_id,
+                    mcp_payment_url    = :payment_url
+                WHERE id = :id";
+        return $this->execute($sql, [
+            ':id'          => $adId,
+            ':hours'       => $hours,
+            ':price'       => $price,
+            ':payment_id'  => $mcpPaymentId,
+            ':payment_url' => $mcpPaymentUrl,
+        ]);
+    }
+
+    /**
+     * Отмена брони слота закрепа автором или по таймауту
+     */
+    public function cancelPinReservation(int $adId): bool {
+        $sql = "UPDATE base_baraholka SET
+                    pin_status = 'cancelled',
+                    pay_type   = 'free'
+                WHERE id = :id AND pin_status = 'pending_payment'";
+        return $this->execute($sql, [':id' => $adId]);
+    }
+
+    /**
+     * Установка статуса успешной оплаты закрепа
+     */
+    public function setPinPaid(int $adId): bool {
+        $sql = "UPDATE base_baraholka SET
+                    pin_status = 'paid',
+                    pay_status = 1,
+                    pay_type   = 'pin_paid'
+                WHERE id = :id";
+        return $this->execute($sql, [':id' => $adId]);
+    }
+
+    /**
+     * Активация закрепа в канале при публикации администратором
+     */
+    public function activatePin(int $adId, string $messageId, int $hours): bool {
+        $sql = "UPDATE base_baraholka SET
+                    pin_status        = 'active',
+                    pinned_message_id = :mid,
+                    pinned_at         = NOW(),
+                    pin_until         = DATE_ADD(NOW(), INTERVAL :hours HOUR),
+                    post              = 1,
+                    moder             = 1,
+                    published_at      = NOW()
+                WHERE id = :id";
+        return $this->execute($sql, [
+            ':id'    => $adId,
+            ':mid'   => $messageId,
+            ':hours' => $hours,
+        ]);
+    }
+
+    /**
+     * Получение просроченных закрепов для снятия кроном
+     */
+    public function getExpiredPins(): array {
+        $sql = "SELECT id, chat_id, pinned_message_id, pin_duration_hours, pin_until
+                FROM base_baraholka
+                WHERE pin_status = 'active' AND pin_until <= NOW()";
+        return $this->query($sql);
+    }
+
+    /**
+     * Пометка закрепа как истекшего
+     */
+    public function markPinExpired(int $adId): bool {
+        $sql = "UPDATE base_baraholka SET pin_status = 'expired' WHERE id = :id";
+        return $this->execute($sql, [':id' => $adId]);
+    }
+
+    /**
+     * Поиск объявления по ID платежа MCP ЮKassa
+     */
+    public function getAdByMcpPaymentId(string $paymentId): ?array {
+        $sql = "SELECT * FROM base_baraholka WHERE mcp_payment_id = :payment_id LIMIT 1";
+        $res = $this->query($sql, [':payment_id' => $paymentId]);
+        return $res[0] ?? null;
+    }
+
+    /**
+     * Получение объявлений с ожидающей оплатой MCP-закрепа (бронь не старше 15 минут)
+     *
+     * @param int $limit Максимальное количество записей за один проход
+     * @return array
+     */
+    public function getPendingMcpPinAds(int $limit = 10): array {
+        $limit = max(1, $limit);
+        $sql = "SELECT * FROM base_baraholka
+                WHERE pin_status = 'pending_payment'
+                  AND mcp_payment_id IS NOT NULL
+                  AND mcp_payment_id != ''
+                  AND pin_reserved_at >= DATE_SUB(NOW(), INTERVAL 15 MINUTE)
+                ORDER BY id ASC
+                LIMIT {$limit}";
+        return $this->query($sql);
+    }
+
+    /**
+     * Сброс всех активных, оплаченных и ожидающих оплаты закрепов (для админ-команды /unpin)
+     *
+     * @return array{reset_count: int, expired_count: int, cancelled_count: int, pinned_message_ids: array<int, string>}
+     */
+    public function resetAllActiveAndPendingPins(): array {
+        $sql = "SELECT id, pin_status, pinned_message_id
+                FROM base_baraholka
+                WHERE pin_status IN ('active', 'paid', 'pending_payment')";
+        $rows = $this->query($sql);
+
+        if (empty($rows)) {
+            return [
+                'reset_count'        => 0,
+                'expired_count'      => 0,
+                'cancelled_count'    => 0,
+                'pinned_message_ids' => [],
+            ];
+        }
+
+        $expiredCount = 0;
+        $cancelledCount = 0;
+        $pinnedMessageIds = [];
+
+        foreach ($rows as $row) {
+            $status = (string)($row['pin_status'] ?? '');
+            if ($status === 'active' || $status === 'paid') {
+                $expiredCount++;
+            } elseif ($status === 'pending_payment') {
+                $cancelledCount++;
+            }
+
+            $mid = trim((string)($row['pinned_message_id'] ?? ''));
+            if ($mid !== '' && !in_array($mid, $pinnedMessageIds, true)) {
+                $pinnedMessageIds[] = $mid;
+            }
+        }
+
+        if ($expiredCount > 0) {
+            $this->execute(
+                "UPDATE base_baraholka SET pin_status = 'expired' WHERE pin_status IN ('active', 'paid')"
+            );
+        }
+
+        if ($cancelledCount > 0) {
+            $this->execute(
+                "UPDATE base_baraholka SET pin_status = 'cancelled', pay_type = 'free' WHERE pin_status = 'pending_payment'"
+            );
+        }
+
+        return [
+            'reset_count'        => count($rows),
+            'expired_count'      => $expiredCount,
+            'cancelled_count'    => $cancelledCount,
+            'pinned_message_ids' => $pinnedMessageIds,
+        ];
     }
 
     /**
